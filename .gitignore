@@ -5,6 +5,8 @@ Cargo.lock.bak
 # Python
 __pycache__/
 *.pyc
+.pytest_cache/
+.ruff_cache/
 
 # Captures (may contain user account names, MSA tickets, XSTS tokens)
 *.flows

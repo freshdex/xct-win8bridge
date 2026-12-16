@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python lint & tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install test and lint dependencies
+        run: python -m pip install --upgrade pip ecdsa pytest ruff
+
+      - name: Lint with ruff
+        run: ruff check addon tests
+
+      - name: Run unit tests
+        run: pytest -v
+
+  rust:
+    name: Rust check & clippy
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build all targets
+        run: cargo build --locked
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets

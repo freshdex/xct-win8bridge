@@ -1,6 +1,8 @@
 @echo off
 rem xct-win8bridge launcher -- one-click setup + run with live intercept log.
 rem Double-click this file. It will self-elevate (UAC prompt).
+rem Optional flags:
+rem   --upgrade   Force pip upgrade of mitmproxy and ecdsa on startup.
 
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
@@ -10,12 +12,18 @@ rem     launch.bat auto-updates by comparing this against the latest release
 rem     tag; a forgotten bump means users ship-loop re-downloading.
 set "LAUNCHER_VERSION=v1.8"
 
+set "FORCE_UPGRADE=0"
+if /I "%~1"=="--upgrade" set "FORCE_UPGRADE=1"
+if "%XCT_UPGRADE_DEPS%"=="1" set "FORCE_UPGRADE=1"
+
 rem --- self-elevate ----------------------------------------------------------
 net session >nul 2>&1
 if errorlevel 1 (
     echo.
     echo [*] Admin required. Relaunching elevated via UAC...
-    powershell -NoProfile -Command "Start-Process '%~f0' -Verb RunAs"
+    set "XCT_SELF=%~f0"
+    set "XCT_ARGS=%*"
+    powershell -NoProfile -Command "if ($env:XCT_ARGS) { Start-Process -FilePath $env:XCT_SELF -ArgumentList $env:XCT_ARGS -Verb RunAs } else { Start-Process -FilePath $env:XCT_SELF -Verb RunAs }"
     exit /b
 )
 
@@ -41,6 +49,7 @@ rem down properly. Idempotent: a normal launch starts with no stale state
 rem and these are no-ops.
 reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v ProxyEnable /t REG_DWORD /d 0 /f >nul 2>&1
 netsh winhttp reset proxy >nul 2>&1
+powershell -NoProfile -Command "Add-Type -Namespace Xct -Name WinInet -MemberDefinition '[DllImport(\"wininet.dll\",SetLastError=true)] public static extern bool InternetSetOption(IntPtr h,int o,IntPtr b,int l);'; [void][Xct.WinInet]::InternetSetOption([IntPtr]::Zero,39,[IntPtr]::Zero,0); [void][Xct.WinInet]::InternetSetOption([IntPtr]::Zero,37,[IntPtr]::Zero,0)" >nul 2>&1
 taskkill /F /IM mitmdump.exe      >nul 2>&1
 taskkill /F /IM mitmweb.exe       >nul 2>&1
 taskkill /F /IM ticket_server.exe >nul 2>&1
@@ -59,7 +68,7 @@ if exist "%~dp0.git" (
 
 echo [*] Checking for launcher updates...
 set "REMOTE_VERSION="
-for /f "delims=" %%i in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $latest = (Invoke-RestMethod -Uri 'https://api.github.com/repos/freshdex/xct-win8bridge/releases/latest' -TimeoutSec 5).tag_name; if ([version]$latest.TrimStart('v') -gt [version]('%LAUNCHER_VERSION%').TrimStart('v')) { $latest } } catch { }"') do set "REMOTE_VERSION=%%i"
+for /f "delims=" %%i in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $latest = (Invoke-RestMethod -Uri 'https://api.github.com/repos/freshdex/xct-win8bridge/releases/latest' -Headers @{'User-Agent'='xct-win8bridge'} -TimeoutSec 5).tag_name; if ([version]$latest.TrimStart('v') -gt [version]('%LAUNCHER_VERSION%').TrimStart('v')) { $latest } } catch { }"') do set "REMOTE_VERSION=%%i"
 
 if "%REMOTE_VERSION%"=="" (
     echo     [up to date or offline]
@@ -114,14 +123,11 @@ exit /b 0
 
 rem --- port selection --------------------------------------------------------
 rem Default mitmproxy listen port is 8080. That collides with SABnzbd,
-rem Tomcat, common dev servers, etc. Walk a fallback ladder of ports and
-rem silently use the first free one -- no user prompt.
+rem Tomcat, common dev servers, etc. Walk a fallback ladder of ports in a
+rem single PowerShell invocation and silently use the first free one.
 set "MITM_PORT="
-for %%P in (8080 8081 8082 8083 8084 8085 8086 8087 18080 18081 18082 18083) do (
-    if not defined MITM_PORT (
-        powershell -NoProfile -Command "try { $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, %%P); $l.Start(); $l.Stop(); exit 0 } catch { exit 1 }"
-        if not errorlevel 1 set "MITM_PORT=%%P"
-    )
+for /f "delims=" %%P in ('powershell -NoProfile -Command "foreach ($p in @(8080,8081,8082,8083,8084,8085,8086,8087,18080,18081,18082,18083)) { try { $l=[System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback,$p); $l.Start(); $l.Stop(); Write-Output $p; break } catch {} }"') do (
+    if not defined MITM_PORT set "MITM_PORT=%%P"
 )
 if not defined MITM_PORT (
     echo [!] No free port found in 8080..8087 / 18080..18083. Aborting.
@@ -156,7 +162,7 @@ rem arguments to install from the Microsoft Store" and exits non-zero. Detect
 rem real python by *running* it; if it doesn't run, install silently from
 rem python.org. Goto-based flow used here on purpose: nested if-blocks with
 rem parens in echo / rem text trip cmd's block parser ^("... was unexpected"^).
-set "PY_VER=3.12.7"
+set "PY_VER=3.12.10"
 set "PY_DIR=%ProgramFiles%\Python312"
 python -c "import sys" >nul 2>&1
 if not errorlevel 1 goto :python_done
@@ -169,6 +175,7 @@ if errorlevel 1 goto :python_download_fail
 echo       Running Python %PY_VER% installer ^(quiet, ~30s^)...
 "%PY_INSTALLER%" /quiet InstallAllUsers=1 PrependPath=1 Include_test=0 Include_launcher=1
 if errorlevel 1 goto :python_install_fail
+del "%PY_INSTALLER%" >nul 2>&1
 
 rem InstallAllUsers=1 + PrependPath=1 puts python at %ProgramFiles%\Python312
 rem and registers it in Machine PATH. The current cmd session won't see that
@@ -197,12 +204,28 @@ pause & exit /b 1
 
 :python_done
 
-echo [1/7] Installing Python packages (mitmproxy, ecdsa)...
+echo [1/7] Checking Python packages (mitmproxy, ecdsa)...
+set "DEPS_PRESENT=0"
+python -c "import mitmproxy, ecdsa" >nul 2>&1
+if not errorlevel 1 set "DEPS_PRESENT=1"
+
+if "%DEPS_PRESENT%"=="1" if "%FORCE_UPGRADE%"=="0" (
+    echo       [already installed -- pass --upgrade to update]
+    goto :deps_done
+)
+
+echo       Installing / upgrading mitmproxy and ecdsa...
 python -m pip install --quiet --disable-pip-version-check --upgrade mitmproxy ecdsa
 if errorlevel 1 (
-    echo [!] pip install failed. Check your internet/Python install and retry.
-    pause & exit /b 1
+    if "%DEPS_PRESENT%"=="1" (
+        echo       [upgrade failed / offline -- continuing with installed versions]
+    ) else (
+        echo [!] pip install failed. Check your internet/Python install and retry.
+        pause & exit /b 1
+    )
 )
+
+:deps_done
 
 rem The standalone mitmproxy Windows installer ships its own embedded
 rem Python and cannot see the 'ecdsa' we just pip-installed. If that
@@ -253,17 +276,24 @@ if exist "target\release\ticket_server.exe" (
 
 rem --- mitmproxy CA + trust --------------------------------------------------
 echo [3/7] Generating mitmproxy CA cert (once, if missing)...
-if not exist "%USERPROFILE%\.mitmproxy\mitmproxy-ca-cert.cer" (
+set "MITM_CA=%USERPROFILE%\.mitmproxy\mitmproxy-ca-cert.cer"
+if not exist "%MITM_CA%" (
     echo       No CA on disk yet. Starting mitmdump briefly to generate one...
-    start "" /B mitmdump --listen-port 18099 -q
-    timeout /t 4 /nobreak >nul
+    start "" /B mitmdump --listen-host 127.0.0.1 --listen-port !MITM_PORT! -q
+    powershell -NoProfile -Command "for ($i=0; $i -lt 30; $i++) { if (Test-Path $env:MITM_CA) { exit 0 }; Start-Sleep -Milliseconds 500 }; exit 1"
     taskkill /F /IM mitmdump.exe >nul 2>&1
+    if not exist "%MITM_CA%" (
+        echo [!] Timed out waiting for mitmproxy to generate %MITM_CA%.
+        pause & exit /b 1
+    )
+) else (
+    echo       [already present]
 )
 
 echo [4/7] Ensuring mitmproxy CA is trusted by Windows...
 certutil -store -silent Root | findstr /C:"O=mitmproxy" >nul 2>&1
 if errorlevel 1 (
-    certutil -addstore -f Root "%USERPROFILE%\.mitmproxy\mitmproxy-ca-cert.cer"
+    certutil -addstore -f Root "%MITM_CA%"
     if errorlevel 1 (
         echo [!] Failed to install mitmproxy CA into LocalMachine\Root.
         pause & exit /b 1
@@ -338,9 +368,8 @@ set "TICKET_SERVER_LOG=%TEMP%\xct_ticket_server.log"
 del "%TICKET_SERVER_LOG%" >nul 2>&1
 start "" /B "%TICKET_SERVER%" > "%TICKET_SERVER_LOG%" 2>&1
 
-rem Health-check before proceeding.
-timeout /t 2 /nobreak >nul
-powershell -NoProfile -Command "try { $null = Invoke-WebRequest -Uri 'http://127.0.0.1:8099/health' -TimeoutSec 3 -UseBasicParsing; exit 0 } catch { exit 1 }"
+rem Poll /health up to 6s (200ms steps) so warm starts proceed immediately.
+powershell -NoProfile -Command "for ($i=0; $i -lt 30; $i++) { try { $null = Invoke-WebRequest -Uri 'http://127.0.0.1:8099/health' -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop; exit 0 } catch { Start-Sleep -Milliseconds 200 } }; exit 1"
 if errorlevel 1 (
     echo [!] ticket_server failed to start. Log tail:
     powershell -NoProfile -Command "Get-Content -Tail 20 '%TICKET_SERVER_LOG%' 2>$null"
@@ -359,8 +388,8 @@ if errorlevel 1 (
     echo       Microsoft sign-in dialog can render. Approve it when it appears.
     taskkill /F /IM ticket_server.exe >nul 2>&1
     timeout /t 1 /nobreak >nul
-    start "xct-win8bridge: ticket_server" cmd /k "%TICKET_SERVER%"
-    timeout /t 2 /nobreak >nul
+    start "xct-win8bridge: ticket_server" cmd /k ""%TICKET_SERVER%""
+    powershell -NoProfile -Command "for ($i=0; $i -lt 25; $i++) { try { $null = Invoke-WebRequest -Uri 'http://127.0.0.1:8099/health' -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop; exit 0 } catch { Start-Sleep -Milliseconds 200 } }; exit 1"
     powershell -NoProfile -Command "try { $null = Invoke-WebRequest -Uri 'http://127.0.0.1:8099/ticket' -TimeoutSec 120 -UseBasicParsing -ErrorAction Stop; exit 0 } catch { Write-Host ('       ' + $_.Exception.Message); exit 1 }"
     if errorlevel 1 (
         echo [!] Could not mint an MBI ticket. See the visible ticket_server
@@ -380,6 +409,8 @@ echo [7/7] Enabling system proxies (WinINET + WinHTTP)...
 reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v ProxyServer /t REG_SZ /d "127.0.0.1:!MITM_PORT!" /f >nul
 reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v ProxyEnable /t REG_DWORD /d 1 /f >nul
 netsh winhttp set proxy proxy-server="127.0.0.1:!MITM_PORT!" bypass-list="<-loopback>" >nul
+rem Notify running WinINET consumers immediately so apps do not wait for a poll.
+powershell -NoProfile -Command "Add-Type -Namespace Xct -Name WinInet -MemberDefinition '[DllImport(\"wininet.dll\",SetLastError=true)] public static extern bool InternetSetOption(IntPtr h,int o,IntPtr b,int l);'; [void][Xct.WinInet]::InternetSetOption([IntPtr]::Zero,39,[IntPtr]::Zero,0); [void][Xct.WinInet]::InternetSetOption([IntPtr]::Zero,37,[IntPtr]::Zero,0)" >nul 2>&1
 
 rem --- close-cleanup watcher ------------------------------------------------
 rem cmd.exe doesn't run any downstream cleanup when its window dies. Only
@@ -388,45 +419,36 @@ rem bottom of this script; closing via the window X, taskkill, or Ctrl+C
 rem -> Y all leave proxies pointed at 127.0.0.1:!MITM_PORT! and helpers running,
 rem forcing the user to remember to launch stop.bat manually.
 rem
-rem Resolve our own PID via a unique window-title marker matched against
-rem `tasklist /v`. (Don't try to use PowerShell's $PID.ParentProcessId --
-rem PS is spawned under a `cmd /c` that for /f wraps around the command,
-rem so its ParentProcessId is that intermediate cmd, which dies the moment
-rem PS exits and would make Wait-Process fire stop.bat immediately.)
-set "LAUNCHER_MARKER=xct-launcher-%RANDOM%-%RANDOM%-%RANDOM%"
-title %LAUNCHER_MARKER%
-set "LAUNCHER_PID="
-for /f "tokens=2 delims=," %%p in ('tasklist /v /fo csv /nh ^| findstr /c:"%LAUNCHER_MARKER%"') do if not defined LAUNCHER_PID set "LAUNCHER_PID=%%~p"
+rem Resolve our own cmd.exe PID via Win32_Process parent chain (works in
+rem both classic conhost and Windows Terminal, where `tasklist /v` window
+rem titles belong to WindowsTerminal.exe instead of cmd.exe). `for /f`
+rem wraps PowerShell in an intermediate `cmd.exe /c powershell ...`, so
+rem walk past that wrapper to the true launcher PID.
 title xct-win8bridge launcher %LAUNCHER_VERSION%
+set "LAUNCHER_PID="
+for /f "delims=" %%p in ('powershell -NoProfile -Command "$eq=[char]61; $a=(Get-CimInstance Win32_Process -Filter ('ProcessId'+$eq+$PID)).ParentProcessId; $b=Get-CimInstance Win32_Process -Filter ('ProcessId'+$eq+$a); if ($b -and $b.Name -ieq 'cmd.exe' -and $b.CommandLine -like '*powershell*') { $b.ParentProcessId } else { $a }"') do (
+    if not defined LAUNCHER_PID set "LAUNCHER_PID=%%p"
+)
 
+rem Watcher script: blocks on Wait-Process for the launcher's PID, then runs
+rem stop.bat --quiet. Idempotent against the inline `call stop.bat --quiet`
+rem at the end of this script. Launched detached and hidden via native WMI
+rem Win32_Process.Create (ShowWindow=0) instead of VBScript, which Microsoft
+rem deprecated/removed in Windows 11 24H2+.
 if defined LAUNCHER_PID (
-    rem Watcher script: blocks on Wait-Process for the launcher's PID,
-    rem then runs stop.bat. Idempotent against the inline `call stop.bat`
-    rem at the end of this script.
     set "WATCHER_CMD=%TEMP%\xct_watcher.cmd"
     > "!WATCHER_CMD!" echo @echo off
     >> "!WATCHER_CMD!" echo powershell -NoProfile -Command "Wait-Process -Id !LAUNCHER_PID! -ErrorAction SilentlyContinue"
-    >> "!WATCHER_CMD!" echo call "%~dp0stop.bat"
+    >> "!WATCHER_CMD!" echo call "%~dp0stop.bat" --quiet
 
-    rem VBS shim to run the watcher detached + truly hidden. Start-Process
-    rem -WindowStyle Hidden is unreliable when invoked from an elevated
-    rem cmd (intermittently flashes a window or fails to detach); the
-    rem long-standing WScript.Shell.Run pattern with mode 0 is the
-    rem bulletproof way to fire-and-forget a console process invisibly.
-    rem `)` must be escaped as `^)` because we're inside an `if (...)`
-    rem block and unescaped close-parens prematurely terminate the block,
-    rem so without the caret the VBS gets written without its closing
-    rem paren and cscript fails with "Expected ')'" at compile time.
-    set "WATCHER_VBS=%TEMP%\xct_watcher.vbs"
-    > "!WATCHER_VBS!" echo Set WshShell = CreateObject("WScript.Shell"^)
-    >> "!WATCHER_VBS!" echo WshShell.Run "cmd /c """"!WATCHER_CMD!""""", 0, False
-    cscript //nologo "!WATCHER_VBS!" >nul
+    set "XCT_WCMD=cmd.exe /c ""!WATCHER_CMD!"""
+    powershell -NoProfile -Command "$si=New-CimInstance -ClassName Win32_ProcessStartup -Property @{ShowWindow=[uint16]0} -ClientOnly; $null=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$env:XCT_WCMD;ProcessStartupInformation=$si}" >nul 2>&1
 )
 
 color 0A
 echo.
 echo ============================================================
-echo   READY -- mitmdump starts below in this window
+echo   READY -- mitmdump listening on 127.0.0.1:!MITM_PORT!
 echo ============================================================
 echo.
 echo   Launch any of these titles from your Start Menu:
@@ -436,6 +458,9 @@ echo     Microsoft Minesweeper          Microsoft.MicrosoftMinesweeper_8wekyb3d8
 echo     Microsoft Solitaire Collection Microsoft.MicrosoftSolitaireCollection_8wekyb3d8bbwe
 echo     Microsoft Adera                Microsoft.Adera_8wekyb3d8bbwe
 echo     Microsoft Taptiles             Microsoft.Taptiles_8wekyb3d8bbwe
+echo     Microsoft Wordament            Microsoft.Studios.Wordament_8wekyb3d8bbwe
+echo     Microsoft Rocket Riot 3D       Microsoft.RocketRiot.Patched_54fpwjmqm1ce6
+echo     TY the Tasmanian Tiger         Microsoft.TYtheTasmanianTiger_8wekyb3d8bbwe
 echo     Hitman GO                      39C668CD.HitmanGO_r7bfsmp40f67j
 echo     Assassin's Creed Pirates       Ubisoft.AssassinsCreedPirates_ngz4m417e0mpw
 echo     Hydro Thunder Hurricane        Microsoft.Studios.HydroThunderHurricane_8wekyb3d8bbwe
@@ -461,7 +486,7 @@ rem useful signal. Leaving titlestorage in the view filter too would flood
 rem the launcher window with per-flow request/response lines (games like
 rem Mahjong poll titlestorage dozens of times per second). Non-xboxlive
 rem traffic is already short-circuited by the addon and hidden here.
-rem `[xbl_bridge]` ctx.log lines are logger-level, not view-filtered, so
+rem `[xbl_bridge]` log lines are logger-level, not view-filtered, so
 rem they still appear regardless.
 rem
 rem connection_strategy=lazy + upstream_cert=false:
@@ -496,4 +521,4 @@ mitmdump --listen-host 127.0.0.1 --listen-port !MITM_PORT! -s addon\xbl_bridge.p
 rem Reached after mitmdump exits normally or the user presses Ctrl+C then N.
 echo.
 echo [*] mitmdump stopped. Running stop.bat to clean up...
-call "%~dp0stop.bat"
+call "%~dp0stop.bat" --quiet

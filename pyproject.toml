@@ -1,0 +1,46 @@
+[project]
+name = "xct-win8bridge"
+version = "1.8.0"
+description = "Compatibility bridge restoring Xbox Live sign-in for Windows 8-era UWP titles via public Microsoft APIs."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "ecdsa>=0.19",
+    "mitmproxy>=11.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "F",    # pyflakes
+    "W",    # pycodestyle warnings
+    "I",    # isort
+    "UP",   # pyupgrade
+    "B",    # flake8-bugbear
+    "BLE",  # flake8-blind-except
+    "LOG",  # flake8-logging
+    "S",    # flake8-bandit (security)
+]
+ignore = [
+    "E501",  # long log strings & comments are intentional in the addon
+    "S101",  # assert is used for type narrowing and pytest
+    "S310",  # urllib.request.urlopen is used exclusively with hardcoded https/localhost URLs
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106", "S108", "S314"]

@@ -48,16 +48,45 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from xml.sax.saxutils import escape as _xml_escape
+
+import ecdsa
+from mitmproxy import http
+
+logger = logging.getLogger("xbl_bridge")
 
 # Full rolling log of everything routed through Python's logging system
-# while mitmdump is up: [xbl_bridge] ctx.log messages, mitmproxy's per-flow
+# while mitmdump is up: [xbl_bridge] messages, mitmproxy's per-flow
 # request/response lines, internal errors. The launcher window scrolls and
 # can't be scrolled back after a long session -- this file can, and errors
 # reported by the user can be inspected on demand.
 MITMDUMP_LOG = os.path.join(tempfile.gettempdir(), "xct_mitmdump.log")
 
-import ecdsa
-from mitmproxy import ctx, http
+
+def _parse_iso_utc(ts: str | None) -> float | None:
+    """Parse an Xbox Live ISO-8601 UTC timestamp (e.g.
+    `2026-05-03T18:00:00.1234567Z`) into a POSIX epoch float."""
+    if not ts or not isinstance(ts, str):
+        return None
+    s = ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    # Python's fromisoformat handles up to 6 fractional digits; XBL emits 7
+    # (100ns ticks). Trim excess fractional digits if present.
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$", s)
+    if m:
+        base, frac, tz = m.groups()
+        if frac:
+            s = f"{base}.{frac[:6].ljust(6, '0')}{tz}"
+        else:
+            s = f"{base}{tz}"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.UTC)
+        return dt.timestamp()
+    except ValueError:
+        return None
 
 
 def _forge_xsts_rstr(xsts_token: str, message_id: str) -> bytes:
@@ -71,10 +100,11 @@ def _forge_xsts_rstr(xsts_token: str, message_id: str) -> bytes:
     The bearer JWT is the format these clients ask for via
     `http://oauth.net/grant_type/xjwt/1.0/bearer`.
     """
-    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    now = datetime.datetime.now(datetime.UTC).replace(microsecond=0)
     expires = now + datetime.timedelta(hours=16)
     iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     iso_exp = expires.strftime("%Y-%m-%dT%H:%M:%SZ")
+    safe_msg_id = _xml_escape(message_id)
     # WS-Security base64 encoding for BinarySecurityToken
     b64 = base64.b64encode(xsts_token.encode("ascii")).decode("ascii")
     envelope = (
@@ -84,7 +114,7 @@ def _forge_xsts_rstr(xsts_token: str, message_id: str) -> bytes:
         '<a:Action s:mustUnderstand="1">'
         'http://docs.oasis-open.org/ws-sx/ws-trust/200512/RSTRC/IssueFinal'
         '</a:Action>'
-        f'<a:RelatesTo>{message_id}</a:RelatesTo>'
+        f'<a:RelatesTo>{safe_msg_id}</a:RelatesTo>'
         '</s:Header>'
         '<s:Body>'
         '<trust:RequestSecurityTokenResponseCollection'
@@ -127,11 +157,22 @@ def _forge_xsts_rstr(xsts_token: str, message_id: str) -> bytes:
 
 # --- configuration ----------------------------------------------------------
 
-TICKET_SERVER_URL = "http://127.0.0.1:8099/ticket"
+TICKET_SERVER_URL = os.environ.get(
+    "XCT_TICKET_SERVER_URL", "http://127.0.0.1:8099/ticket"
+)
 USER_AUTH_URL = "https://user.auth.xboxlive.com/user/authenticate"
 DEVICE_AUTH_URL = "https://device.auth.xboxlive.com/device/authenticate"
 XSTS_URL = "https://xsts.auth.xboxlive.com/xsts/authorize"
 XBOXLIVE_RP = "http://xboxlive.com"
+
+# Refresh XSTS proactively this many seconds before NotAfter.
+XSTS_REFRESH_MARGIN_SECS = 600
+# Fallback token TTL if XSTS response omits NotAfter.
+XSTS_DEFAULT_TTL_SECS = 12 * 3600
+# Minimum seconds between retry attempts if bootstrap/refresh fails.
+BOOTSTRAP_RETRY_INTERVAL_SECS = 30
+# Minimum seconds between stat() polls for bridge_titles.json hot-reload.
+CONFIG_RELOAD_INTERVAL_SECS = 5
 
 # Hosts the server still requires XBL2.0 on. Those tokens are dead — no
 # modern bridge possible. We pass them through untouched so we don't make
@@ -207,6 +248,7 @@ ACHIEVEMENT_PROXY_TITLEIDS = {
 REVOKED_CONTENT_IDS = {
     "714C3220-7798-F4AE-071D-9C1C8F40558F",  # Microsoft Taptiles
 }
+_REVOKED_CONTENT_IDS_UPPER = frozenset(r.upper() for r in REVOKED_CONTENT_IDS)
 KNOWN_GOOD_CONTENT_ID_ENV = os.environ.get("XCT_KNOWN_GOOD_CONTENT_ID", "").strip()
 
 # --- Per-title rewrite tables (loaded from xct-win8pass) --------------
@@ -240,43 +282,55 @@ KNOWN_GOOD_CONTENT_ID_ENV = os.environ.get("XCT_KNOWN_GOOD_CONTENT_ID", "").stri
 # If the config file is missing the bridge still works -- per-title
 # rewrites just don't fire. A clear warning is logged once at startup.
 
-def _load_bridge_titles_config() -> dict[str, set[str]]:
+def _default_bridge_titles_path() -> str:
+    return os.path.join(
+        os.environ.get("PROGRAMDATA", r"C:\ProgramData"),
+        "xct",
+        "bridge_titles.json",
+    )
+
+
+def _load_bridge_titles_config(
+    cfg_path: str | None = None,
+    *,
+    warn_if_missing: bool = True,
+) -> dict[str, set[str]]:
     """Load %PROGRAMDATA%\\xct\\bridge_titles.json (written by
     xct-win8pass) into the four allowlist sets. Returns empty sets on
     missing/malformed file (with a warning -- the bridge is still useful
     for diagnostics without per-title rewrites)."""
-    empty = {
+    empty: dict[str, set[str]] = {
         "titlestorage_shim_titlegroups":     set(),
         "upsell_bypass_product_ids":         set(),
         "entitlement_forge_content_ids":     set(),
         "acquire_receipt_forge_product_ids": set(),
     }
-    cfg_path = os.path.join(
-        os.environ.get("PROGRAMDATA", r"C:\ProgramData"),
-        "xct", "bridge_titles.json",
-    )
-    if not os.path.isfile(cfg_path):
-        logging.warning(
-            "[xbl_bridge] no per-title config at %s -- per-title rewrites "
-            "(titlestorage shim / upsell bypass / entitlement forge) will "
-            "not fire. Run xct-win8pass's patch.ps1 against any title to "
-            "generate the file.", cfg_path,
-        )
+    path = cfg_path or _default_bridge_titles_path()
+    if not os.path.isfile(path):
+        if warn_if_missing:
+            logger.warning(
+                "[xbl_bridge] no per-title config at %s -- per-title rewrites "
+                "(titlestorage shim / upsell bypass / entitlement forge) will "
+                "not fire. Run xct-win8pass's patch.ps1 against any title to "
+                "generate the file.", path,
+            )
         return empty
     try:
-        with open(cfg_path, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
-    except Exception as exc:
-        logging.warning(
+        if not isinstance(data, dict):
+            raise TypeError(f"expected JSON object, got {type(data).__name__}")
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning(
             "[xbl_bridge] failed to parse %s: %s -- per-title rewrites disabled.",
-            cfg_path, exc,
+            path, exc,
         )
         return empty
     return {
-        "titlestorage_shim_titlegroups":     {s.lower() for s in data.get("titlestorage_shim_titlegroups",   []) or []},
-        "upsell_bypass_product_ids":         {s.upper() for s in data.get("upsell_bypass_product_ids",       []) or []},
-        "entitlement_forge_content_ids":     {s.upper() for s in data.get("entitlement_forge_content_ids",   []) or []},
-        "acquire_receipt_forge_product_ids": {s.upper() for s in data.get("acquire_receipt_forge_product_ids", []) or []},
+        "titlestorage_shim_titlegroups":     {str(s).lower() for s in data.get("titlestorage_shim_titlegroups",   []) or []},
+        "upsell_bypass_product_ids":         {str(s).upper() for s in data.get("upsell_bypass_product_ids",       []) or []},
+        "entitlement_forge_content_ids":     {str(s).upper() for s in data.get("entitlement_forge_content_ids",   []) or []},
+        "acquire_receipt_forge_product_ids": {str(s).upper() for s in data.get("acquire_receipt_forge_product_ids", []) or []},
     }
 
 
@@ -284,7 +338,7 @@ _BRIDGE_TITLES_CFG = _load_bridge_titles_config()
 ENTITLEMENT_FORGE_CONTENT_IDS     = _BRIDGE_TITLES_CFG["entitlement_forge_content_ids"]
 UPSELL_BYPASS_PRODUCT_IDS         = _BRIDGE_TITLES_CFG["upsell_bypass_product_ids"]
 ACQUIRE_RECEIPT_FORGE_PRODUCT_IDS = _BRIDGE_TITLES_CFG["acquire_receipt_forge_product_ids"]
-logging.info(
+logger.info(
     "[xbl_bridge] per-title config: %d titlegroups, %d upsell pids, "
     "%d entitlement-forge content IDs, %d acquire-receipt forge pids",
     len(_BRIDGE_TITLES_CFG["titlestorage_shim_titlegroups"]),
@@ -372,7 +426,38 @@ SSL_CTX = ssl.create_default_context()
 # at mitmproxy. urllib would otherwise route our bootstrap calls back
 # through the same proxy - infinite loop, then timeout. Build a proxy-less
 # opener that bypasses WinINET/env proxy detection entirely.
-_NOPROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_NOPROXY_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    urllib.request.HTTPSHandler(context=SSL_CTX),
+)
+
+# Pre-compiled regexes & constant host sets used on hot paths.
+_DEAD_BACKEND_TRACE_HOSTS = frozenset({
+    "ping.wordament.net",
+    "wordament.net",
+    "licensing.mp.microsoft.com",
+    "licensingwindows.mp.microsoft.com",
+    "storeedge.microsoft.com",
+    "collections.mp.microsoft.com",
+    "da.xboxservices.com",
+})
+_AUTH_TRACE_HOSTS = frozenset({
+    "user.auth.xboxlive.com",
+    "device.auth.xboxlive.com",
+    "title.auth.xboxlive.com",
+    "xsts.auth.xboxlive.com",
+})
+_XBL_TRACE_SKIP_HOSTS = frozenset({
+    "titlestorage.xboxlive.com",
+    "userpresence.xboxlive.com",
+})
+_PROGRESS_TITLEACHIEVEMENTS_RE = re.compile(
+    r"^/users/xuid\((\d+)\)/progress/titleachievements"
+)
+_CONTENT_ID_RE = re.compile(
+    r"contentId=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})"
+)
+_MESSAGE_ID_RE = re.compile(rb"<a:MessageID>([^<]+)</a:MessageID>")
 
 # 100ns ticks between 1601-01-01 (Windows FILETIME epoch) and 1970-01-01 (Unix epoch)
 FILETIME_EPOCH_OFFSET = 116_444_736_000_000_000
@@ -494,7 +579,7 @@ def _exchange_mbi_for_user_token(mbi_ticket: str) -> str:
 
 
 def _mint_device_token(signer: RequestSigner) -> tuple[str, str]:
-    device_id = "{%s}" % uuid.uuid4()
+    device_id = f"{{{uuid.uuid4()}}}"
     resp = _post_json(
         DEVICE_AUTH_URL,
         {
@@ -559,12 +644,25 @@ class _SuppressConnectionEvents(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             msg = record.getMessage()
-        except Exception:
+        except Exception:  # noqa: BLE001 -- never drop log records on bad format args
             return True
         return not any(n in msg for n in self._NEEDLES)
 
 
 class XblBridge:
+    _INTERCEPT_ROUTES = (
+        ("GET",  re.compile(r"^/xbox/user$"),                                                  "_h_xbox_user_current"),
+        ("GET",  re.compile(r"^/xbox/users/(?P<xuid>\d+)/profile$"),                           "_h_xbox_user_profile"),
+        ("GET",  re.compile(r"^/xbox/users/(?P<xuid>\d+)/title/(?P<tid>\d+)/achievements$"),   "_h_xbox_user_title_achievements"),
+        ("POST", re.compile(r"^/xbox/users/(?P<xuid>\d+)/title/(?P<tid>\d+)/achievements/(?P<aid>\d+)/unlock$"), "_h_xbox_achievement_unlock"),
+        # Diagnostic sink. The shim's xct::state::Trace() POSTs every
+        # event here so it shows up in mitmdump even when the
+        # package dir is read-only for UWP app-container writes.
+        ("POST", re.compile(r"^/xbox/diag$"),                                                  "_h_xbox_diag"),
+        # legacy compat for the existing Cocos2d helper
+        ("GET",  re.compile(r"^/achievements/(?P<tid>\d+)$"),                                  "_h_legacy_earned_names"),
+    )
+
     def __init__(self) -> None:
         self.signer: RequestSigner | None = None
         self.xbl3_auth: str | None = None
@@ -578,6 +676,15 @@ class XblBridge:
         self.xuid: str = ""
         self.gamertag: str = ""
         self.account: str = ""
+        self._xsts_not_after: float = 0.0
+        self._last_bootstrap_attempt: float = 0.0
+        self._file_handler: logging.Handler | None = None
+        self._cfg_path: str = _default_bridge_titles_path()
+        try:
+            self._cfg_mtime: float | None = os.path.getmtime(self._cfg_path)
+        except OSError:
+            self._cfg_mtime = None
+        self._cfg_last_check: float = time.monotonic()
         self.rewrote = 0
         self.passthrough_legacy = 0
         self.signed = 0
@@ -649,30 +756,117 @@ class XblBridge:
                 "%(asctime)s %(levelname)-5s %(name)s: %(message)s"
             ))
             root.addHandler(fh)
+            self._file_handler = fh
             # Raise root level if it's currently higher than DEBUG, else
             # the FileHandler won't see DEBUG/INFO records.
             if root.level == logging.NOTSET or root.level > logging.DEBUG:
                 root.setLevel(logging.DEBUG)
-            ctx.log.info(f"[xbl_bridge] full log -> {MITMDUMP_LOG}")
-        except Exception as exc:
-            ctx.log.warn(
-                f"[xbl_bridge] could not open log file {MITMDUMP_LOG}: {exc}"
+            logger.info("[xbl_bridge] full log -> %s", MITMDUMP_LOG)
+        except OSError as exc:
+            logger.warning(
+                "[xbl_bridge] could not open log file %s: %s", MITMDUMP_LOG, exc
             )
 
+        self._last_bootstrap_attempt = time.monotonic()
         try:
             self._bootstrap()
-        except Exception as exc:
-            ctx.log.error(f"[xbl_bridge] bootstrap FAILED: {exc}")
+        except Exception as exc:  # noqa: BLE001 -- addon must stay loaded on startup error
+            logger.error("[xbl_bridge] bootstrap FAILED: %s", exc)
+
+    def done(self) -> None:
+        """Flush buffered logs and release file handlers on mitmproxy shutdown."""
+        if self._ts_shim_dup_count > 0:
+            logger.info(
+                "[xbl_bridge]   (repeated %dx)", self._ts_shim_dup_count + 1
+            )
+            self._ts_shim_dup_count = 0
+        logger.info(
+            "[xbl_bridge] shutdown -- bridged=%d passthrough_legacy=%d",
+            self.rewrote, self.passthrough_legacy,
+        )
+        if self._file_handler is not None:
+            try:
+                logging.getLogger().removeHandler(self._file_handler)
+                self._file_handler.flush()
+                self._file_handler.close()
+            except OSError:
+                pass
+            self._file_handler = None
+
+    def _maybe_reload_bridge_titles(self) -> None:
+        """Hot-reload %PROGRAMDATA%\\xct\\bridge_titles.json when its mtime
+        changes so running xct-win8pass's patch.ps1 takes effect without
+        restarting the bridge."""
+        now = time.monotonic()
+        if now - self._cfg_last_check < CONFIG_RELOAD_INTERVAL_SECS:
+            return
+        self._cfg_last_check = now
+        try:
+            mtime: float | None = os.path.getmtime(self._cfg_path)
+        except OSError:
+            mtime = None
+        if mtime == self._cfg_mtime:
+            return
+        self._cfg_mtime = mtime
+        cfg = _load_bridge_titles_config(self._cfg_path, warn_if_missing=False)
+        _SHIM_TITLEGROUPS.clear()
+        _SHIM_TITLEGROUPS.update(cfg["titlestorage_shim_titlegroups"])
+        ENTITLEMENT_FORGE_CONTENT_IDS.clear()
+        ENTITLEMENT_FORGE_CONTENT_IDS.update(cfg["entitlement_forge_content_ids"])
+        UPSELL_BYPASS_PRODUCT_IDS.clear()
+        UPSELL_BYPASS_PRODUCT_IDS.update(cfg["upsell_bypass_product_ids"])
+        ACQUIRE_RECEIPT_FORGE_PRODUCT_IDS.clear()
+        ACQUIRE_RECEIPT_FORGE_PRODUCT_IDS.update(cfg["acquire_receipt_forge_product_ids"])
+        logger.info(
+            "[xbl_bridge] reloaded per-title config: %d titlegroups, %d upsell pids, "
+            "%d entitlement-forge content IDs, %d acquire-receipt forge pids",
+            len(_SHIM_TITLEGROUPS),
+            len(UPSELL_BYPASS_PRODUCT_IDS),
+            len(ENTITLEMENT_FORGE_CONTENT_IDS),
+            len(ACQUIRE_RECEIPT_FORGE_PRODUCT_IDS),
+        )
+
+    def _ensure_token_ready(self) -> bool:
+        """Ensure an XBL3.0 token is available and not near expiration.
+
+        Handles two cases transparently:
+          1. Startup bootstrap failed (e.g. transient network/WAM error) ->
+             retries at most once every BOOTSTRAP_RETRY_INTERVAL_SECS.
+          2. Long-running session approaching XSTS NotAfter -> proactively
+             re-mints a fresh XSTS while keeping the previous token active
+             if the refresh attempt fails before actual expiration.
+        """
+        now_wall = time.time()
+        needs_init = self.xbl3_auth is None
+        needs_refresh = (
+            self._xsts_not_after > 0
+            and now_wall >= self._xsts_not_after - XSTS_REFRESH_MARGIN_SECS
+        )
+        if not needs_init and not needs_refresh:
+            return True
+
+        now_mono = time.monotonic()
+        if now_mono - self._last_bootstrap_attempt < BOOTSTRAP_RETRY_INTERVAL_SECS:
+            return self.xbl3_auth is not None
+        self._last_bootstrap_attempt = now_mono
+
+        reason = "lazy bootstrap" if needs_init else "XSTS token near expiry, refreshing"
+        logger.info("[xbl_bridge] %s...", reason)
+        try:
+            self._bootstrap()
+        except Exception as exc:  # noqa: BLE001 -- keep previous token / stay alive
+            logger.warning("[xbl_bridge] %s failed: %s", reason, exc)
+        return self.xbl3_auth is not None
 
     def _bootstrap(self) -> None:
-        ctx.log.info("[xbl_bridge] MBI ticket from ticket_server...")
+        logger.info("[xbl_bridge] MBI ticket from ticket_server...")
         mbi, account = _fetch_mbi_ticket()
         self.account = account
-        ctx.log.info(f"[xbl_bridge]   account={account} mbi_len={len(mbi)}")
+        logger.info("[xbl_bridge]   account=%s mbi_len=%d", account, len(mbi))
 
         user_token = _exchange_mbi_for_user_token(mbi)
         self.user_token = user_token
-        ctx.log.info(f"[xbl_bridge] UserToken ({len(user_token)} bytes)")
+        logger.info("[xbl_bridge] UserToken (%d bytes)", len(user_token))
 
         # Mint a simple (UserTokens-only) XSTS. Empirically this works for
         # every endpoint Mahjong actually consumes successfully — profile,
@@ -691,32 +885,34 @@ class XblBridge:
         xsts_token = xsts["Token"]
         self.xsts_token_raw = xsts_token
         self.xbl3_auth = f"XBL3.0 x={self.uhs};{xsts_token}"
-        ctx.log.info(
-            f"[xbl_bridge] READY — gamertag={self.gamertag} xuid={self.xuid} "
-            f"simple XSTS token_len={len(xsts_token)}"
+        parsed_exp = _parse_iso_utc(xsts.get("NotAfter"))
+        self._xsts_not_after = (
+            parsed_exp if parsed_exp is not None else time.time() + XSTS_DEFAULT_TTL_SECS
+        )
+        logger.info(
+            "[xbl_bridge] READY — gamertag=%s xuid=%s simple XSTS token_len=%d",
+            self.gamertag, self.xuid, len(xsts_token),
         )
         if self._known_good_content_id:
-            ctx.log.info(
-                f"[xbl_bridge]   license rewrite seeded with Content ID "
-                f"{self._known_good_content_id}"
+            logger.info(
+                "[xbl_bridge]   license rewrite seeded with Content ID %s",
+                self._known_good_content_id,
             )
 
         self._fetch_achievements_for_proxy_titles()
 
-    def _fetch_achievements_for_proxy_titles(self) -> None:
+    def _fetch_achievements_for_proxy_titles(self, title_ids: set[int] | None = None) -> None:
         """Pre-fetch achievement state from achievements.xboxlive.com for
-        every TitleId in ACHIEVEMENT_PROXY_TITLEIDS. The bridge has the
-        XBL3.0 token + the user's XUID, so it can read the user's actual
-        progress directly (the in-package Microsoft.Xbox.dll path the game
-        would normally use is broken on self-signed sideloads -- see
-        BRIDGE_INTERCEPT_HOST docstring).
-
-        Cached as JSON bytes ready to serve; refreshed only on bridge
-        restart (the user's earned achievements rarely change mid-session).
+        every TitleId in ACHIEVEMENT_PROXY_TITLEIDS (or a specified subset).
+        The bridge has the XBL3.0 token + the user's XUID, so it can read
+        the user's actual progress directly (the in-package
+        Microsoft.Xbox.dll path the game would normally use is broken on
+        self-signed sideloads -- see BRIDGE_INTERCEPT_HOST docstring).
         """
         if not self.xuid or not self.xbl3_auth:
             return
-        for tid in ACHIEVEMENT_PROXY_TITLEIDS:
+        targets = title_ids if title_ids is not None else ACHIEVEMENT_PROXY_TITLEIDS
+        for tid in targets:
             try:
                 # Contract version 1 is what Win8-era / Xbox 360 titles like
                 # Gravity Guy use server-side. v2 returns 200 with
@@ -770,19 +966,19 @@ class XblBridge:
 
                 self._achievements_cache[tid] = json.dumps(simplified).encode("utf-8")
                 n_earned = sum(1 for a in simplified if a["percent"] >= 100)
-                ctx.log.info(
-                    f"[xbl_bridge] achievement proxy: TitleId {tid} -> "
-                    f"{len(simplified)} achievements ({n_earned} earned)"
+                logger.info(
+                    "[xbl_bridge] achievement proxy: TitleId %d -> "
+                    "%d achievements (%d earned)",
+                    tid, len(simplified), n_earned,
                 )
-            except Exception as exc:
-                ctx.log.warn(
-                    f"[xbl_bridge] achievement proxy: fetch failed for "
-                    f"TitleId {tid}: {exc}"
+            except (OSError, urllib.error.URLError, ValueError, TypeError, UnicodeDecodeError) as exc:
+                logger.warning(
+                    "[xbl_bridge] achievement proxy: fetch failed for "
+                    "TitleId %d: %s",
+                    tid, exc,
                 )
 
     def request(self, flow: http.HTTPFlow) -> None:
-        if self.xbl3_auth is None:
-            return
         host = flow.request.host or ""
 
         # Magic-URL handler. Game-side IL patches in companion
@@ -791,10 +987,32 @@ class XblBridge:
         # XblAuthManager rejects the self-signed sideload) through
         # http://xct-bridge.invalid/<resource>. mitmproxy receives the
         # request via the system proxy; we synthesise the response and
-        # never forward upstream.
+        # never forward upstream. Lives BEFORE the auth check so
+        # `/xbox/diag` works even if bootstrap failed, and auth-requiring
+        # routes return a clean 503 instead of failing DNS on `.invalid`.
         if host == BRIDGE_INTERCEPT_HOST:
             self._serve_bridge_intercept(flow)
             return
+
+        # Dead hosts: short-circuit with a synthetic response so the game's
+        # state machine unblocks instead of hanging on a 10s+ TCP timeout.
+        # Setting flow.response here prevents mitmproxy from ever trying to
+        # reach the (unreachable) upstream. Lives BEFORE the .xboxlive.com
+        # early-return and auth check because dead hosts never need an XBL
+        # token and some (tiles.xbox.com) aren't on the xboxlive.com domain.
+        shim = DEAD_HOSTS_SHIM_200.get(host)
+        if shim is not None:
+            status, body, content_type = shim
+            flow.response = http.Response.make(
+                status, body, {"Content-Type": content_type}
+            )
+            logger.info(
+                "[xbl_bridge] dead-host shim: %s %s%s -> %d(%dB)",
+                flow.request.method, host, flow.request.path[:100], status, len(body),
+            )
+            return
+
+        self._maybe_reload_bridge_titles()
 
         # Microsoft Store license-content rewrite + shim. Sideloaded
         # copies of Store-revoked titles (Taptiles, etc.) call
@@ -839,9 +1057,9 @@ class XblBridge:
                 req_body = flow.request.get_content() or b""
                 req_json = json.loads(req_body.decode("utf-8"))
                 cid = (req_json.get("contentId") or "").upper()
-            except Exception:
+            except (ValueError, UnicodeDecodeError, AttributeError):
                 cid = ""
-            if cid not in {r.upper() for r in REVOKED_CONTENT_IDS}:
+            if cid not in _REVOKED_CONTENT_IDS_UPPER:
                 return  # Pass through to MS unmodified.
 
             if self._maybe_rewrite_license_request(flow):
@@ -862,31 +1080,17 @@ class XblBridge:
                 200, synth,
                 {"Content-Type": "application/json", "Cache-Control": "no-store"},
             )
-            ctx.log.info(
-                f"[xbl_bridge] license-content shim: synthesised 200 empty-license "
-                f"for revoked contentId={cid} (no known-good substitute yet)"
-            )
-            return
-
-        # Dead hosts: short-circuit with a synthetic response so the game's
-        # state machine unblocks instead of hanging on a 10s+ TCP timeout.
-        # Setting flow.response here prevents mitmproxy from ever trying to
-        # reach the (unreachable) upstream. Lives BEFORE the .xboxlive.com
-        # early-return because some dead hosts (tiles.xbox.com) aren't on
-        # the xboxlive.com domain.
-        shim = DEAD_HOSTS_SHIM_200.get(host)
-        if shim is not None:
-            status, body, content_type = shim
-            flow.response = http.Response.make(
-                status, body, {"Content-Type": content_type}
-            )
-            ctx.log.info(
-                f"[xbl_bridge] dead-host shim: {flow.request.method} "
-                f"{host}{flow.request.path[:100]} -> {status}({len(body)}B)"
+            logger.info(
+                "[xbl_bridge] license-content shim: synthesised 200 empty-license "
+                "for revoked contentId=%s (no known-good substitute yet)",
+                cid,
             )
             return
 
         if not host.endswith(".xboxlive.com"):
+            return
+
+        if not self._ensure_token_ready():
             return
 
         # Modern XBL3 auth chain forgery. Short-circuit user.auth /
@@ -899,9 +1103,9 @@ class XblBridge:
                     200, forged,
                     {"Content-Type": "application/json", "Cache-Control": "no-store"},
                 )
-                ctx.log.info(
-                    f"[xbl_bridge] forged modern XBL3 auth: "
-                    f"{flow.request.method} {host}{flow.request.path[:80]}"
+                logger.info(
+                    "[xbl_bridge] forged modern XBL3 auth: %s %s%s",
+                    flow.request.method, host, flow.request.path[:80],
                 )
                 return
 
@@ -910,8 +1114,8 @@ class XblBridge:
         # upstream rejects with x-err=0x8015DA87 (WLID1.0 deprecated for
         # this MSA) the response hook forges a success body carrying the
         # bridge's modern XBL3 JWT; if upstream returns a real <jwt .../>
-        # (MS's partial fix is active for this user) we leave everything
-        # alone so the game signs in natively. See _handle_xsts_response.
+        # (MS's partial fix is active for this user) we leave the response
+        # alone and log the cohort. See _handle_xsts_response.
         # Return here without setting flow.response so mitmproxy forwards
         # upstream.
         if host in ("auth.xboxlive.com", "activeauth.xboxlive.com") and \
@@ -948,6 +1152,7 @@ class XblBridge:
         # correctly when presented a modern XBL3.0 token; bumping the
         # contract version or translating the body to modern schema actively
         # breaks Mahjong's (legacy-shaped) response parser.
+        assert self.xbl3_auth is not None
         flow.request.headers["Authorization"] = self.xbl3_auth
 
         self.rewrote += 1
@@ -957,9 +1162,9 @@ class XblBridge:
         # information (403 -> 200 rewrite). Keeping both floods the window.
         if host == "titlestorage.xboxlive.com":
             return
-        ctx.log.info(
-            f"[xbl_bridge] bridged {flow.request.method} "
-            f"{host}{flow.request.path[:100]}"
+        logger.info(
+            "[xbl_bridge] bridged %s %s%s",
+            flow.request.method, host, flow.request.path[:100],
         )
 
     def _translate_profile_settings_request(self, body: bytes) -> bytes:
@@ -973,7 +1178,7 @@ class XblBridge:
         """
         try:
             req = json.loads(body.decode("utf-8"))
-        except Exception:
+        except (ValueError, UnicodeDecodeError):
             return body
         if "settings" in req and "settingIds" not in req:
             return body  # already modern
@@ -991,31 +1196,31 @@ class XblBridge:
             else:
                 dropped_restricted.append(name)
         if unknown:
-            ctx.log.warn(
-                f"[xbl_bridge] profile-settings shim: unmapped legacy "
-                f"setting IDs {unknown}"
+            logger.warning(
+                "[xbl_bridge] profile-settings shim: unmapped legacy "
+                "setting IDs %s", unknown,
             )
         if dropped_restricted:
-            ctx.log.info(
-                f"[xbl_bridge] profile-settings shim: dropped restricted "
-                f"{dropped_restricted}"
+            logger.info(
+                "[xbl_bridge] profile-settings shim: dropped restricted %s",
+                dropped_restricted,
             )
         new = {"userIds": user_ids, "settings": settings}
-        ctx.log.info(
-            f"[xbl_bridge] profile-settings shim: {len(setting_ids)} "
-            f"legacy ids -> {len(settings)} modern names"
+        logger.info(
+            "[xbl_bridge] profile-settings shim: %d legacy ids -> %d modern names",
+            len(setting_ids), len(settings),
         )
         return json.dumps(new).encode("utf-8")
 
     def response(self, flow: http.HTTPFlow) -> None:
-        if self.xbl3_auth is None:
+        if not flow.response:
             return
         host = flow.request.host or ""
 
         # Microsoft Store license-service traces + passive content-ID
         # learning + entitlement forging. All run on licensing.mp
-        # responses.
-        if host == "licensing.mp.microsoft.com" and flow.response:
+        # responses (independent of XBL3 bootstrap state).
+        if host == "licensing.mp.microsoft.com":
             self._maybe_forge_entitlement_response(flow)
             self._maybe_learn_known_good_content_id(flow)
 
@@ -1025,7 +1230,7 @@ class XblBridge:
         # requested productId (typical for sideloads or de-listed
         # titles). Rewrite to ErrorCode="0" so the game treats receipt-
         # check as passed and proceeds to XBL auth.
-        if host == "licensingwindows.mp.microsoft.com" and flow.response:
+        if host == "licensingwindows.mp.microsoft.com":
             self._maybe_forge_acquire_receipt(flow)
 
         # Catch-all trace for dead-game-backend hosts so we can see
@@ -1033,73 +1238,75 @@ class XblBridge:
         # their original Microsoft Studios servers (most are retired).
         # Single-line summary; if a host needs deeper inspection we can
         # extend per-host.
-        DEAD_BACKEND_TRACE_HOSTS = (
-            "ping.wordament.net",
-            "wordament.net",
-            "licensing.mp.microsoft.com",
-            "licensingwindows.mp.microsoft.com",
-            "storeedge.microsoft.com",
-            "collections.mp.microsoft.com",
-            "da.xboxservices.com",
-        )
-        if host in DEAD_BACKEND_TRACE_HOSTS and flow.response:
+        if host in _DEAD_BACKEND_TRACE_HOSTS:
             req_body = (flow.request.get_content() or b"")[:200]
             resp_body = (flow.response.content or b"")[:300]
-            ctx.log.info(
-                f"[xbl_bridge] DEAD-BACKEND-TRACE {flow.request.method} "
-                f"{host}{flow.request.path[:80]} -> {flow.response.status_code} "
-                f"req={req_body!r} resp={resp_body!r}"
+            logger.info(
+                "[xbl_bridge] DEAD-BACKEND-TRACE %s %s%s -> %d req=%r resp=%r",
+                flow.request.method, host, flow.request.path[:80],
+                flow.response.status_code, req_body, resp_body,
             )
-            if not self._license_xml_dumped:
-                self._license_xml_dumped = True
-                req_full = flow.request.get_content() or b""
-                resp_full = flow.response.content or b""
-                # Dump the FULL request body (uncompressed, decoded). The
-                # ClientChallenge XML inside is just protocol metadata --
-                # the Content ID and any per-call signatures live in
-                # OTHER JSON fields at the top level. Also pretty-print
-                # the JSON keys + first chars of each value so structural
-                # inspection doesn't drown in 12 KB of base64 blobs.
-                try:
-                    req_json = json.loads(req_full.decode("utf-8"))
-                    keys_summary = "\n".join(
-                        f"      {k}: {repr(v)[:200]}{'...' if len(repr(v)) > 200 else ''}"
-                        for k, v in req_json.items()
-                    )
-                    challenge_b64 = req_json.get("clientChallenge", "")
+            if host == "licensing.mp.microsoft.com":
+                if not self._license_xml_dumped:
+                    self._license_xml_dumped = True
+                    req_full = flow.request.get_content() or b""
+                    resp_full = flow.response.content or b""
+                    # Dump the FULL request body (uncompressed, decoded). The
+                    # ClientChallenge XML inside is just protocol metadata --
+                    # the Content ID and any per-call signatures live in
+                    # OTHER JSON fields at the top level. Also pretty-print
+                    # the JSON keys + first chars of each value so structural
+                    # inspection doesn't drown in 12 KB of base64 blobs.
                     try:
-                        decoded_xml = base64.b64decode(challenge_b64).decode("utf-8", errors="replace")
-                    except Exception:
-                        decoded_xml = "<<challenge decode failed>>"
-                except Exception as exc:
-                    keys_summary = f"<<json parse failed: {exc}>>"
-                    decoded_xml = ""
-                ctx.log.info(
-                    f"[xbl_bridge] LICENSE-DUMP one-shot full trace for "
-                    f"{flow.request.method} {flow.request.path}\n"
-                    f"  status: {flow.response.status_code}\n"
-                    f"  request_body_len: {len(req_full)} bytes\n"
-                    f"  request_json_keys (truncated values):\n{keys_summary}\n"
-                    f"  decoded_challenge_xml ({len(decoded_xml)} chars):\n"
-                    f"    {decoded_xml}\n"
-                    f"  response_body ({len(resp_full)} bytes):\n"
-                    f"    {resp_full[:2000].decode('utf-8', errors='replace')}"
-                )
-            else:
-                ctx.log.info(
-                    f"[xbl_bridge] LICENSE-TRACE {flow.request.method} "
-                    f"{flow.request.path[:80]} -> {flow.response.status_code}"
-                )
+                        req_json = json.loads(req_full.decode("utf-8"))
+                        keys_summary = "\n".join(
+                            f"      {k}: {repr(v)[:200]}{'...' if len(repr(v)) > 200 else ''}"
+                            for k, v in req_json.items()
+                        )
+                        challenge_b64 = req_json.get("clientChallenge", "")
+                        try:
+                            decoded_xml = base64.b64decode(challenge_b64).decode("utf-8", errors="replace")
+                        except (ValueError, TypeError):
+                            decoded_xml = "<<challenge decode failed>>"
+                    except (ValueError, UnicodeDecodeError, AttributeError) as exc:
+                        keys_summary = f"<<json parse failed: {exc}>>"
+                        decoded_xml = ""
+                    logger.info(
+                        "[xbl_bridge] LICENSE-DUMP one-shot full trace for %s %s\n"
+                        "  status: %d\n"
+                        "  request_body_len: %d bytes\n"
+                        "  request_json_keys (truncated values):\n%s\n"
+                        "  decoded_challenge_xml (%d chars):\n"
+                        "    %s\n"
+                        "  response_body (%d bytes):\n"
+                        "    %s",
+                        flow.request.method, flow.request.path,
+                        flow.response.status_code,
+                        len(req_full),
+                        keys_summary,
+                        len(decoded_xml),
+                        decoded_xml,
+                        len(resp_full),
+                        resp_full[:2000].decode("utf-8", errors="replace"),
+                    )
+                else:
+                    logger.info(
+                        "[xbl_bridge] LICENSE-TRACE %s %s -> %d",
+                        flow.request.method, flow.request.path[:80],
+                        flow.response.status_code,
+                    )
             return
 
         if not host.endswith(".xboxlive.com"):
+            return
+
+        if self.xbl3_auth is None:
             return
 
         # Reactive XSts forgery. See _handle_xsts_response.
         if (
             host in ("auth.xboxlive.com", "activeauth.xboxlive.com")
             and flow.request.path.startswith("/XSts")
-            and flow.response
         ):
             self._handle_xsts_response(flow)
             # Do not return — let the AUTH-TRACE block below log the final
@@ -1112,7 +1319,6 @@ class XblBridge:
         # `token_required` instead of 403 -- same effect.
         if (
             host == "titlestorage.xboxlive.com"
-            and flow.response
             and flow.response.status_code in (401, 403)
             and _titlestorage_should_shim(flow.request.path)
         ):
@@ -1133,16 +1339,15 @@ class XblBridge:
         # XBL stack on packagespc, so this is safe to apply universally.
         if (
             host == "packagespc.xboxlive.com"
-            and flow.response
             and flow.response.status_code == 403
             and flow.request.path.startswith("/GetBasePackage/")
         ):
             flow.response.status_code = 200
             flow.response.headers["Content-Type"] = "application/json"
             flow.response.set_content(b"{}")
-            ctx.log.info(
-                f"[xbl_bridge] packagespc shim: 403 -> 200(empty) "
-                f"{flow.request.path[:100]}"
+            logger.info(
+                "[xbl_bridge] packagespc shim: 403 -> 200(empty) %s",
+                flow.request.path[:100],
             )
             return
 
@@ -1157,7 +1362,6 @@ class XblBridge:
         # / `timeUnlocked` onto matching catalog rows.
         if (
             host == "progress.xboxlive.com"
-            and flow.response
             and flow.response.status_code == 200
             and flow.request.method == "GET"
             and "/progress/titleachievements" in (flow.request.path or "")
@@ -1172,24 +1376,16 @@ class XblBridge:
         # x-err code or an "Identity" / "Restricted" reason that tells us
         # exactly where the auth chain broke. Low frequency (only during
         # sign-in), high value.
-        AUTH_TRACE_HOSTS = (
-            "user.auth.xboxlive.com",
-            "device.auth.xboxlive.com",
-            "title.auth.xboxlive.com",
-            "xsts.auth.xboxlive.com",
-        )
-        if flow.response and host in AUTH_TRACE_HOSTS:
+        if host in _AUTH_TRACE_HOSTS:
             body = (flow.response.content or b"")[:400]
-            try:
-                body_repr = body.decode("utf-8", errors="replace")
-            except Exception:
-                body_repr = repr(body)
+            body_repr = body.decode("utf-8", errors="replace")
             x_err = flow.response.headers.get("x-err", "")
-            ctx.log.info(
-                f"[xbl_bridge] AUTH-TRACE {flow.request.method} {host}{flow.request.path[:80]} "
-                f"-> {flow.response.status_code}"
-                + (f" x-err={x_err}" if x_err else "")
-                + f" body={body_repr!r}"
+            logger.info(
+                "[xbl_bridge] AUTH-TRACE %s %s%s -> %d%s body=%r",
+                flow.request.method, host, flow.request.path[:80],
+                flow.response.status_code,
+                f" x-err={x_err}" if x_err else "",
+                body_repr,
             )
 
         # Surface any 4xx/5xx on xboxlive hosts (was previously only
@@ -1198,18 +1394,18 @@ class XblBridge:
         # roll past in the launcher window. Include the request's
         # Authorization header (truncated) and both bodies so the bridge
         # log alone is enough to diagnose without firing up Fiddler.
-        if flow.response and flow.response.status_code >= 400:
+        if flow.response.status_code >= 400:
             req_body = (flow.request.get_content() or b"")[:400]
             resp_body = (flow.response.content or b"")[:400]
             req_auth = flow.request.headers.get("Authorization", "")
-            ctx.log.warn(
-                f"[xbl_bridge] {flow.response.status_code} on {flow.request.method} "
-                f"{host}{flow.request.path[:120]}  "
-                f"wwwauth={flow.response.headers.get('WWW-Authenticate', '')[:120]!r} "
-                f"x-err={flow.response.headers.get('x-err', '')!r} "
-                f"req_auth={req_auth[:160]!r} "
-                f"req_body={req_body!r} "
-                f"resp_body={resp_body!r}"
+            logger.warning(
+                "[xbl_bridge] %d on %s %s%s  wwwauth=%r x-err=%r "
+                "req_auth=%r req_body=%r resp_body=%r",
+                flow.response.status_code, flow.request.method,
+                host, flow.request.path[:120],
+                flow.response.headers.get("WWW-Authenticate", "")[:120],
+                flow.response.headers.get("x-err", ""),
+                req_auth[:160], req_body, resp_body,
             )
 
         # Per-flow trace for `*.xboxlive.com` traffic so the bridge log
@@ -1219,25 +1415,18 @@ class XblBridge:
         # collapsed shim log, userpresence pings every minute and adds
         # no diagnostic value) to keep the log readable. Set
         # XCT_TRACE_XBL=0 to disable entirely.
-        XBL_TRACE_SKIP_HOSTS = {
-            "titlestorage.xboxlive.com",
-            "userpresence.xboxlive.com",
-        }
         if (
-            flow.response
-            and host not in XBL_TRACE_SKIP_HOSTS
+            host not in _XBL_TRACE_SKIP_HOSTS
             and os.environ.get("XCT_TRACE_XBL", "1") != "0"
         ):
             req_body = (flow.request.get_content() or b"")[:300]
             resp_body = (flow.response.content or b"")[:300]
             req_auth = flow.request.headers.get("Authorization", "")
-            ctx.log.info(
-                f"[xbl_bridge] XBL-TRACE {flow.request.method} "
-                f"{host}{flow.request.path[:120]} -> "
-                f"{flow.response.status_code} "
-                f"req_auth={req_auth[:120]!r} "
-                f"req_body={req_body!r} "
-                f"resp_body={resp_body!r}"
+            logger.info(
+                "[xbl_bridge] XBL-TRACE %s %s%s -> %d "
+                "req_auth=%r req_body=%r resp_body=%r",
+                flow.request.method, host, flow.request.path[:120],
+                flow.response.status_code, req_auth[:120], req_body, resp_body,
             )
 
     def _serve_bridge_intercept(self, flow: http.HTTPFlow) -> None:
@@ -1280,29 +1469,18 @@ class XblBridge:
         path = (flow.request.path or "/").split("?", 1)[0]
         method = flow.request.method
 
-        routes = [
-            ("GET",  r"^/xbox/user$",                                                  self._h_xbox_user_current),
-            ("GET",  r"^/xbox/users/(?P<xuid>\d+)/profile$",                          self._h_xbox_user_profile),
-            ("GET",  r"^/xbox/users/(?P<xuid>\d+)/title/(?P<tid>\d+)/achievements$", self._h_xbox_user_title_achievements),
-            ("POST", r"^/xbox/users/(?P<xuid>\d+)/title/(?P<tid>\d+)/achievements/(?P<aid>\d+)/unlock$", self._h_xbox_achievement_unlock),
-            # Diagnostic sink. The shim's xct::state::Trace() POSTs every
-            # event here so it shows up in mitmdump even when the
-            # package dir is read-only for UWP app-container writes.
-            ("POST", r"^/xbox/diag$",                                                  self._h_xbox_diag),
-            # legacy compat for the existing Cocos2d helper
-            ("GET",  r"^/achievements/(?P<tid>\d+)$",                                  self._h_legacy_earned_names),
-        ]
-        for m_method, pattern, handler in routes:
+        for m_method, pattern, handler_name in self._INTERCEPT_ROUTES:
             if method != m_method:
                 continue
-            match = re.match(pattern, path)
+            match = pattern.match(path)
             if match:
+                handler = getattr(self, handler_name)
                 try:
                     handler(flow, **match.groupdict())
-                except Exception as exc:
-                    ctx.log.error(
-                        f"[xbl_bridge] bridge-intercept handler {handler.__name__} "
-                        f"raised: {type(exc).__name__}: {exc}"
+                except Exception as exc:  # noqa: BLE001 -- convert unexpected handler crash to HTTP 500
+                    logger.error(
+                        "[xbl_bridge] bridge-intercept handler %s raised: %s: %s",
+                        handler_name, type(exc).__name__, exc,
                     )
                     if not flow.response:
                         flow.response = http.Response.make(
@@ -1311,7 +1489,7 @@ class XblBridge:
                         )
                 return
 
-        ctx.log.warn(f"[xbl_bridge] bridge-intercept: no route for {method} {path!r}")
+        logger.warning("[xbl_bridge] bridge-intercept: no route for %s %r", method, path)
         flow.response = http.Response.make(
             404, json.dumps({"error": f"no route for {method} {path}"}).encode("utf-8"),
             {"Content-Type": "application/json"},
@@ -1319,16 +1497,31 @@ class XblBridge:
 
     # --- bridge-intercept handlers ---------------------------------------
 
+    def _resolve_xuid(self, xuid: str, route: str) -> str:
+        """Substitute the bootstrap XUID when a shim passes sentinel xuid=0.
+
+        Happens when a title queries profile/achievements before the shim's
+        background sign-in fetch has populated cached identity.
+        """
+        if xuid == "0" and self.xuid:
+            logger.info(
+                "[xbl_bridge] %s: substituting bootstrap xuid=%s",
+                route, self.xuid,
+            )
+            return str(self.xuid)
+        return xuid
+
     def _h_xbox_diag(self, flow: http.HTTPFlow) -> None:
         """POST /xbox/diag — log a shim-side diagnostic event."""
         body = (flow.request.get_content() or b"").decode("utf-8", errors="replace")
-        ctx.log.info(f"[xbl_bridge] SHIM-DIAG {body}")
+        logger.info("[xbl_bridge] SHIM-DIAG %s", body)
         flow.response = http.Response.make(
             204, b"", {"Content-Type": "text/plain"},
         )
 
     def _h_xbox_user_current(self, flow: http.HTTPFlow) -> None:
         """GET /xbox/user — current signed-in user identity."""
+        self._ensure_token_ready()
         if not self.xuid or not self.gamertag:
             flow.response = http.Response.make(
                 503, json.dumps({"error": "bridge not bootstrapped"}).encode(),
@@ -1343,14 +1536,21 @@ class XblBridge:
             200, body,
             {"Content-Type": "application/json", "Cache-Control": "no-store"},
         )
-        ctx.log.info(f"[xbl_bridge] bridge-intercept: /xbox/user -> xuid={self.xuid}")
+        logger.info("[xbl_bridge] bridge-intercept: /xbox/user -> xuid=%s", self.xuid)
 
     def _h_xbox_user_profile(self, flow: http.HTTPFlow, xuid: str) -> None:
-        """GET /xbox/users/{xuid}/profile — proxy peoplehub for the profile.
+        """GET /xbox/users/{xuid}/profile — proxy profile.xboxlive.com.
 
-        Maps peoplehub's response into the Microsoft.Xbox.UserProfile
+        Maps the profile-settings response into the Microsoft.Xbox.UserProfile
         WinRT shape (Gamertag, Gamerscore, GamerPictureUrl, Bio, ...).
         """
+        if not self._ensure_token_ready():
+            flow.response = http.Response.make(
+                503, json.dumps({"error": "bridge not bootstrapped"}).encode(),
+                {"Content-Type": "application/json"},
+            )
+            return
+        xuid = self._resolve_xuid(xuid, f"/xbox/users/{xuid}/profile")
         # profile.xboxlive.com is the canonical XBL profile-settings API.
         # Returns a `profileUsers[].settings[]` array of {id, value} pairs
         # where id is the setting name (Gamertag, Gamerscore, ...).
@@ -1384,8 +1584,8 @@ class XblBridge:
             })
             with _NOPROXY_OPENER.open(req, timeout=15) as resp:
                 upstream = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
-            ctx.log.warn(f"[xbl_bridge] /xbox/users/{xuid}/profile fetch failed: {exc}")
+        except (OSError, urllib.error.URLError, ValueError, UnicodeDecodeError) as exc:
+            logger.warning("[xbl_bridge] /xbox/users/%s/profile fetch failed: %s", xuid, exc)
             flow.response = http.Response.make(
                 502, json.dumps({"error": str(exc)}).encode(),
                 {"Content-Type": "application/json"},
@@ -1432,7 +1632,7 @@ class XblBridge:
             200, json.dumps(out).encode("utf-8"),
             {"Content-Type": "application/json"},
         )
-        ctx.log.info(f"[xbl_bridge] bridge-intercept: /xbox/users/{xuid}/profile -> {out['gamertag']}")
+        logger.info("[xbl_bridge] bridge-intercept: /xbox/users/%s/profile -> %s", xuid, out["gamertag"])
 
     def _maybe_merge_progress_titleachievements(self, flow: http.HTTPFlow) -> None:
         """Stamp v1 unlock state onto a 200 progress.xboxlive.com
@@ -1444,10 +1644,7 @@ class XblBridge:
         `unlocked` / `unlockedOnline` true and copy the unlock timestamp
         + flags so the game's Achievements UI renders the user's progress.
         """
-        m = re.match(
-            r"^/users/xuid\((\d+)\)/progress/titleachievements",
-            flow.request.path or "",
-        )
+        m = _PROGRESS_TITLEACHIEVEMENTS_RE.match(flow.request.path or "")
         if not m:
             return
         xuid = m.group(1)
@@ -1457,7 +1654,7 @@ class XblBridge:
 
         try:
             body = json.loads((flow.response.content or b"").decode("utf-8"))
-        except Exception:
+        except (ValueError, UnicodeDecodeError):
             return
         achievements = body.get("achievements")
         if not isinstance(achievements, list) or not achievements:
@@ -1475,10 +1672,10 @@ class XblBridge:
             })
             with _NOPROXY_OPENER.open(req, timeout=10) as resp:
                 unlocked_data = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
-            ctx.log.warn(
-                f"[xbl_bridge] titleachievements merge: v1 fetch failed for "
-                f"tid {tid}: {exc}"
+        except (OSError, urllib.error.URLError, ValueError, UnicodeDecodeError) as exc:
+            logger.warning(
+                "[xbl_bridge] titleachievements merge: v1 fetch failed for tid %s: %s",
+                tid, exc,
             )
             return
 
@@ -1491,9 +1688,10 @@ class XblBridge:
             if aid and bool(a.get("unlocked")):
                 unlocked_by_id[aid] = a
         if not unlocked_by_id:
-            ctx.log.info(
-                f"[xbl_bridge] titleachievements merge: tid {tid} has no v1 "
-                f"unlocks for xuid {xuid}, leaving response untouched"
+            logger.info(
+                "[xbl_bridge] titleachievements merge: tid %s has no v1 "
+                "unlocks for xuid %s, leaving response untouched",
+                tid, xuid,
             )
             return
 
@@ -1525,10 +1723,10 @@ class XblBridge:
             flow.response.headers["Content-Length"] = str(
                 len(flow.response.content or b"")
             )
-        ctx.log.info(
-            f"[xbl_bridge] titleachievements merge: tid {tid} -> "
-            f"{merged}/{len(achievements)} marked unlocked "
-            f"(v1 returned {len(unlocked_by_id)} unlocked)"
+        logger.info(
+            "[xbl_bridge] titleachievements merge: tid %s -> %d/%d marked unlocked "
+            "(v1 returned %d unlocked)",
+            tid, merged, len(achievements), len(unlocked_by_id),
         )
 
     def _h_xbox_user_title_achievements(
@@ -1541,33 +1739,37 @@ class XblBridge:
         Returns Microsoft.Xbox.Achievement-shaped JSON, which the shim
         marshals 1:1 into WinRT objects.
         """
+        if not self._ensure_token_ready():
+            flow.response = http.Response.make(
+                503, json.dumps({"error": "bridge not bootstrapped"}).encode(),
+                {"Content-Type": "application/json"},
+            )
+            return
+
         # Parse query opts (skipItems, maxItems, unlockedOnly).
         # mitmproxy's flow.request.query is a MultiDictView, which exposes
         # .get() / .get_all() but isn't a string. Use it directly.
         q = flow.request.query
         unlocked_only = (q.get("unlockedOnly") or "false").lower() == "true"
         try:
-            max_items = int(q.get("maxItems") or "100")
+            max_items = max(1, int(q.get("maxItems") or "100"))
         except ValueError:
             max_items = 100
+        try:
+            skip_items = max(0, int(q.get("skipItems") or "0"))
+        except ValueError:
+            skip_items = 0
 
-        # xuid=0 is the shim's "I don't have an identity yet" sentinel --
-        # happens when a title queries achievements before the shim's
-        # background sign-in fetch has populated cached identity. The
-        # bridge has the real bootstrap xuid in `self.xuid`, so substitute
-        # it here. Without this the title's "Fetching data..." spinner
-        # hangs after a 403 from xboxlive.com (no such user with xuid=0).
-        if xuid == "0" and self.xuid:
-            ctx.log.info(
-                f"[xbl_bridge] /xbox/users/0/title/{tid}/achievements: "
-                f"substituting bootstrap xuid={self.xuid}"
-            )
-            xuid = str(self.xuid)
+        xuid = self._resolve_xuid(
+            xuid, f"/xbox/users/{xuid}/title/{tid}/achievements"
+        )
 
         url = (
             f"https://achievements.xboxlive.com/users/xuid({xuid})"
             f"/achievements?titleId={tid}&maxItems={max_items}"
         )
+        if skip_items > 0:
+            url += f"&skipItems={skip_items}"
         if unlocked_only:
             url += "&unlockedOnly=true"
 
@@ -1579,10 +1781,10 @@ class XblBridge:
             })
             with _NOPROXY_OPENER.open(req, timeout=15) as resp:
                 upstream = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
-            ctx.log.warn(
-                f"[xbl_bridge] /xbox/users/{xuid}/title/{tid}/achievements "
-                f"fetch failed: {exc}"
+        except (OSError, urllib.error.URLError, ValueError, UnicodeDecodeError) as exc:
+            logger.warning(
+                "[xbl_bridge] /xbox/users/%s/title/%s/achievements fetch failed: %s",
+                xuid, tid, exc,
             )
             flow.response = http.Response.make(
                 502, json.dumps({"error": str(exc)}).encode(),
@@ -1620,9 +1822,10 @@ class XblBridge:
             200, json.dumps(out).encode("utf-8"),
             {"Content-Type": "application/json"},
         )
-        ctx.log.info(
-            f"[xbl_bridge] bridge-intercept: /xbox/users/{xuid}/title/{tid}/achievements "
-            f"-> {len(items)} items ({sum(1 for i in items if i['isEarned'])} earned)"
+        logger.info(
+            "[xbl_bridge] bridge-intercept: /xbox/users/%s/title/%s/achievements "
+            "-> %d items (%d earned)",
+            xuid, tid, len(items), sum(1 for i in items if i["isEarned"]),
         )
 
     def _h_xbox_achievement_unlock(
@@ -1630,18 +1833,20 @@ class XblBridge:
     ) -> None:
         """POST /xbox/users/{xuid}/title/{tid}/achievements/{aid}/unlock.
 
-        Submits an achievement unlock to MS's achievements service. The
-        Win8-era v1 schema uses the action=progressUpdate mutation
-        endpoint; modern v2 shape works for some titles too. We try v1
-        first (matches the read schema), fall back to v2.
+        Submits an achievement unlock (progressUpdate, percentComplete=100)
+        to achievements.xboxlive.com (contract version 2). Refreshes the
+        legacy proxy cache for `tid` if it is cached.
         """
-        if not self.xbl3_auth:
+        if not self._ensure_token_ready():
             flow.response = http.Response.make(
                 503, json.dumps({"error": "bridge not bootstrapped"}).encode(),
                 {"Content-Type": "application/json"},
             )
             return
 
+        xuid = self._resolve_xuid(
+            xuid, f"/xbox/users/{xuid}/title/{tid}/achievements/{aid}/unlock"
+        )
         url = f"https://achievements.xboxlive.com/users/xuid({xuid})/achievements"
         body_json = {
             "action":       "progressUpdate",
@@ -1658,7 +1863,7 @@ class XblBridge:
                 data=json.dumps(body_json).encode("utf-8"),
                 method="POST",
                 headers={
-                    "Authorization": self.xbl3_auth,
+                    "Authorization": self.xbl3_auth or "",
                     "x-xbl-contract-version": "2",
                     "Content-Type": "application/json",
                 },
@@ -1668,9 +1873,9 @@ class XblBridge:
                 resp_status = resp.status
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="replace")[:500]
-            ctx.log.warn(
-                f"[xbl_bridge] achievement unlock {aid} for tid {tid} -> "
-                f"HTTP {e.code}: {err_body}"
+            logger.warning(
+                "[xbl_bridge] achievement unlock %s for tid %s -> HTTP %d: %s",
+                aid, tid, e.code, err_body,
             )
             flow.response = http.Response.make(
                 502, json.dumps({
@@ -1680,18 +1885,22 @@ class XblBridge:
                 {"Content-Type": "application/json"},
             )
             return
-        except Exception as exc:
-            ctx.log.warn(f"[xbl_bridge] achievement unlock failed: {exc}")
+        except (OSError, urllib.error.URLError, ValueError) as exc:
+            logger.warning("[xbl_bridge] achievement unlock failed: %s", exc)
             flow.response = http.Response.make(
                 502, json.dumps({"error": str(exc)}).encode(),
                 {"Content-Type": "application/json"},
             )
             return
 
-        ctx.log.info(
-            f"[xbl_bridge] bridge-intercept: unlocked achievement {aid} for "
-            f"tid {tid}, xuid {xuid} -> {resp_status} ({len(resp_body)}B)"
+        logger.info(
+            "[xbl_bridge] bridge-intercept: unlocked achievement %s for "
+            "tid %s, xuid %s -> %d (%dB)",
+            aid, tid, xuid, resp_status, len(resp_body),
         )
+        tid_int = int(tid)
+        if tid_int in ACHIEVEMENT_PROXY_TITLEIDS:
+            self._fetch_achievements_for_proxy_titles({tid_int})
         flow.response = http.Response.make(
             200, json.dumps({"ok": True, "upstream_status": resp_status}).encode(),
             {"Content-Type": "application/json"},
@@ -1706,9 +1915,9 @@ class XblBridge:
         tid_int = int(tid)
         body = self._achievements_cache.get(tid_int)
         if body is None:
-            ctx.log.warn(
-                f"[xbl_bridge] legacy /achievements/{tid_int} not in cache "
-                f"(known: {sorted(self._achievements_cache.keys())})"
+            logger.warning(
+                "[xbl_bridge] legacy /achievements/%d not in cache (known: %s)",
+                tid_int, sorted(self._achievements_cache.keys()),
             )
             flow.response = http.Response.make(
                 404, b"[]",
@@ -1723,9 +1932,9 @@ class XblBridge:
                 "Access-Control-Allow-Origin": "*",
             },
         )
-        ctx.log.info(
-            f"[xbl_bridge] bridge-intercept: legacy /achievements/{tid_int} "
-            f"({len(body)}B)"
+        logger.info(
+            "[xbl_bridge] bridge-intercept: legacy /achievements/%d (%dB)",
+            tid_int, len(body),
         )
 
     def _maybe_rewrite_license_request(self, flow: http.HTTPFlow) -> bool:
@@ -1741,20 +1950,20 @@ class XblBridge:
             body = flow.request.get_content() or b""
             req = json.loads(body.decode("utf-8"))
             cid = (req.get("contentId") or "").upper()
-            if cid not in {r.upper() for r in REVOKED_CONTENT_IDS}:
+            if cid not in _REVOKED_CONTENT_IDS_UPPER:
                 return False
             original = req["contentId"]
             req["contentId"] = self._known_good_content_id
             new_body = json.dumps(req).encode("utf-8")
             flow.request.set_content(new_body)
-            ctx.log.info(
-                f"[xbl_bridge] license-content rewrite: contentId "
-                f"{original} -> {self._known_good_content_id} "
-                f"(forwarding modified request to MS)"
+            logger.info(
+                "[xbl_bridge] license-content rewrite: contentId %s -> %s "
+                "(forwarding modified request to MS)",
+                original, self._known_good_content_id,
             )
             return True
-        except Exception as exc:
-            ctx.log.warn(f"[xbl_bridge] license-content rewrite failed: {exc}")
+        except (ValueError, UnicodeDecodeError, AttributeError, KeyError) as exc:
+            logger.warning("[xbl_bridge] license-content rewrite failed: %s", exc)
             return False
 
     def _maybe_forge_acquire_receipt(self, flow: http.HTTPFlow) -> None:
@@ -1783,7 +1992,7 @@ class XblBridge:
         real "no receipt" error. Only titles in
         ACQUIRE_RECEIPT_FORGE_PRODUCT_IDS get the synthetic body.
         """
-        if flow.response.status_code != 200:
+        if not flow.response or flow.response.status_code != 200:
             return
         try:
             # Pull productId out of the request URL: the path is e.g.
@@ -1802,9 +2011,10 @@ class XblBridge:
             # Only forge if MS returned an error; pass through real success.
             if 'ErrorCode="0"' in body and "<Receipt" in body:
                 return
-            now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+            now = datetime.datetime.now(datetime.UTC).replace(microsecond=0)
             iso_now = now.strftime("%Y-%m-%dT%H:%M:%SZ")
             iso_purchase = "2020-01-01T00:00:00Z"
+            safe_product_id = _xml_escape(requested_product_id, {'"': "&quot;"})
             forged = (
                 '<?xml version="1.0" encoding="utf-8"?>'
                 '<ReceiptResponse xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"'
@@ -1812,18 +2022,18 @@ class XblBridge:
                 f'<Receipt Version="1.0" ReceiptDate="{iso_now}"'
                 ' ReceiptDeviceId="00000000-0000-0000-0000-000000000000">'
                 '<AppReceipt Id="00000000-0000-0000-0000-000000000001"'
-                f' AppId="{requested_product_id}"'
+                f' AppId="{safe_product_id}"'
                 f' LicenseType="Full" PurchaseDate="{iso_purchase}"/>'
                 '</Receipt>'
                 '</ReceiptResponse>'
             )
             flow.response.set_content(forged.encode("utf-8"))
-            ctx.log.info(
-                f"[xbl_bridge] AcquireReceipt forge: synthetic receipt "
-                f"with AppId={requested_product_id}"
+            logger.info(
+                "[xbl_bridge] AcquireReceipt forge: synthetic receipt with AppId=%s",
+                requested_product_id,
             )
-        except Exception as exc:
-            ctx.log.warn(f"[xbl_bridge] AcquireReceipt forge failed: {exc}")
+        except (ValueError, TypeError, UnicodeDecodeError, AttributeError) as exc:
+            logger.warning("[xbl_bridge] AcquireReceipt forge failed: %s", exc)
 
     def _maybe_forge_entitlement_response(self, flow: http.HTTPFlow) -> None:
         """Strip a `satisfactionFailure` block from the licensing response
@@ -1845,7 +2055,7 @@ class XblBridge:
              extracted from the request -- the response's upsell
              remediation block is the canonical title identifier.
         """
-        if flow.response.status_code != 200:
+        if not flow.response or flow.response.status_code != 200:
             return
         try:
             resp = json.loads((flow.response.content or b"").decode("utf-8"))
@@ -1860,7 +2070,7 @@ class XblBridge:
                 cid = (req.get("contentId") or "").upper()
                 if cid in {c.upper() for c in ENTITLEMENT_FORGE_CONTENT_IDS}:
                     match_reason = f"contentId={cid}"
-            except Exception:
+            except (ValueError, UnicodeDecodeError, AttributeError):
                 pass
 
             if match_reason is None:
@@ -1880,12 +2090,13 @@ class XblBridge:
                 "contentLicenses": [],
             }).encode("utf-8")
             flow.response.set_content(forged)
-            ctx.log.info(
-                f"[xbl_bridge] entitlement forge: stripped satisfactionFailure "
-                f"-> empty-success ({match_reason})"
+            logger.info(
+                "[xbl_bridge] entitlement forge: stripped satisfactionFailure "
+                "-> empty-success (%s)",
+                match_reason,
             )
-        except Exception as exc:
-            ctx.log.warn(f"[xbl_bridge] entitlement forge failed: {exc}")
+        except (ValueError, TypeError, UnicodeDecodeError, AttributeError) as exc:
+            logger.warning("[xbl_bridge] entitlement forge failed: %s", exc)
 
     def _maybe_learn_known_good_content_id(self, flow: http.HTTPFlow) -> None:
         """If a real licensing.mp call came back 200 (i.e., MS recognised
@@ -1908,39 +2119,33 @@ class XblBridge:
             return
         if not flow.response or flow.response.status_code != 200:
             return
-        revoked_upper = {r.upper() for r in REVOKED_CONTENT_IDS}
         try:
             req = json.loads((flow.request.get_content() or b"").decode("utf-8"))
             cid = req.get("contentId", "")
-            if cid and cid.upper() not in revoked_upper:
+            if cid and cid.upper() not in _REVOKED_CONTENT_IDS_UPPER:
                 self._known_good_content_id = cid
-                ctx.log.info(
-                    f"[xbl_bridge] learned known-good Content ID for license "
-                    f"rewrite: {cid} (any further revoked-title calls will be "
-                    f"rewritten to use this ID)"
+                logger.info(
+                    "[xbl_bridge] learned known-good Content ID for license "
+                    "rewrite: %s (any further revoked-title calls will be "
+                    "rewritten to use this ID)",
+                    cid,
                 )
                 return
-        except Exception:
+        except (ValueError, UnicodeDecodeError, AttributeError):
             pass
-        try:
-            resp_text = (flow.response.content or b"").decode("utf-8", errors="replace")
-            for m in re.finditer(
-                r"contentId=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})",
-                resp_text,
-            ):
-                cid = m.group(1)
-                if cid.upper() in revoked_upper:
-                    continue
-                self._known_good_content_id = cid
-                ctx.log.info(
-                    f"[xbl_bridge] learned known-good Content ID for license "
-                    f"rewrite: {cid} (extracted from {flow.request.path[:60]} "
-                    f"response; any further revoked-title calls will be "
-                    f"rewritten to use this ID)"
-                )
-                return
-        except Exception:
-            pass
+        resp_text = (flow.response.content or b"").decode("utf-8", errors="replace")
+        for m in _CONTENT_ID_RE.finditer(resp_text):
+            cid = m.group(1)
+            if cid.upper() in _REVOKED_CONTENT_IDS_UPPER:
+                continue
+            self._known_good_content_id = cid
+            logger.info(
+                "[xbl_bridge] learned known-good Content ID for license "
+                "rewrite: %s (extracted from %s response; any further "
+                "revoked-title calls will be rewritten to use this ID)",
+                cid, flow.request.path[:60],
+            )
+            return
 
     def _forge_modern_auth_response(self, host: str) -> bytes | None:
         """Build a synthesised success response for the modern XBL3 auth
@@ -1968,7 +2173,7 @@ class XblBridge:
         """
         if not (self.user_token and self.xsts_token_raw and self.uhs and self.xuid):
             return None
-        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        now = datetime.datetime.now(datetime.UTC).replace(microsecond=0)
         expires = now + datetime.timedelta(hours=16)
         iso = now.strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
         iso_exp = expires.strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
@@ -2025,16 +2230,18 @@ class XblBridge:
             self._ts_shim_dup_count += 1
             return
         if self._ts_shim_dup_count > 0:
-            ctx.log.info(
-                f"[xbl_bridge]   (repeated {self._ts_shim_dup_count + 1}x)"
+            logger.info(
+                "[xbl_bridge]   (repeated %dx)", self._ts_shim_dup_count + 1
             )
         self._ts_shim_last_key = key
         self._ts_shim_dup_count = 0
-        ctx.log.info(
-            f"[xbl_bridge] titlestorage shim: {method} {kind} {path[:100]}"
+        logger.info(
+            "[xbl_bridge] titlestorage shim: %s %s %s", method, kind, path[:100]
         )
 
     def _shim_titlestorage(self, flow: http.HTTPFlow) -> None:
+        if not flow.response:
+            return
         method = flow.request.method
         path = flow.request.path
         orig_status = flow.response.status_code
@@ -2059,39 +2266,40 @@ class XblBridge:
 
     def _handle_xsts_response(self, flow: http.HTTPFlow) -> None:
         """Inspect the real auth.xboxlive.com/XSts/xsts.svc/IWSTrust13
-        response and either record that the legacy backend is working for
+        response and either record that the legacy XSts succeeded for
         this user, or forge a success envelope in place if it's rejected.
 
-        Cohort detection:
-          * 200 + body contains `<jwt ` inside RequestedSecurityToken →
-            MS's legacy backend is issuing a real XBL2.0 JWE for this MSA.
-            Set _legacy_backend_works=True and leave the response
-            untouched. The request hook will stop rewriting Authorization
-            on subsequent XBL calls so the game's own tokens flow through.
+        Cohort detection (informational — downstream XBL2.0->XBL3.0
+        rewriting always runs regardless of cohort):
+          * 200 + body contains `<jwt ` inside RequestedSecurityToken ->
+            MS's legacy XSts issued a real XBL2.0 JWE for this MSA.
+            Set _legacy_backend_works=True and leave the XSts response
+            untouched.
           * anything else (status >= 400, x-err header present, missing
-            <jwt>) → treat as the classic post-deprecation rejection.
-            Rewrite the response body to a synthetic RSTRC carrying the
-            bridge's already-minted modern XBL3 JWT, and set
-            _legacy_backend_works=False so XBL2.0→XBL3.0 header swap
-            resumes for later requests.
+            <jwt>) -> post-deprecation rejection. Rewrite the response
+            body to a synthetic RSTRC carrying the bridge's already-
+            minted modern XBL3 JWT, and set _legacy_backend_works=False.
         """
         resp = flow.response
+        if not resp:
+            return
+        orig_status = resp.status_code
         body = resp.content or b""
         x_err = resp.headers.get("x-err", "")
 
         looks_good = (
-            resp.status_code == 200
+            orig_status == 200
             and not x_err
             and b"<jwt " in body
         )
         if looks_good:
             if self._legacy_backend_works is not True:
                 self._legacy_backend_works = True
-                ctx.log.info(
+                logger.info(
                     "[xbl_bridge] legacy XSts succeeded upstream (real "
-                    f"<jwt .../> returned, {len(body)}B). Microsoft's "
-                    "backend works for this MSA — bridge will NOT rewrite "
-                    "Authorization on subsequent XBL requests."
+                    "<jwt .../> returned, %dB). Leaving XSts response "
+                    "untouched; downstream XBL2.0->XBL3.0 rewriting stays active.",
+                    len(body),
                 )
             return
 
@@ -2102,13 +2310,13 @@ class XblBridge:
             else ""
         )
         if not jwt:
-            ctx.log.warn(
+            logger.warning(
                 "[xbl_bridge] XSts upstream failed but bridge not "
                 "bootstrapped; leaving response untouched"
             )
             return
         req_body = flow.request.get_content() or b""
-        msg_id_match = re.search(rb"<a:MessageID>([^<]+)</a:MessageID>", req_body)
+        msg_id_match = _MESSAGE_ID_RE.search(req_body)
         msg_id = (
             msg_id_match.group(1).decode("ascii", "replace")
             if msg_id_match
@@ -2122,24 +2330,26 @@ class XblBridge:
         resp.set_content(forged)
         if self._legacy_backend_works is not False:
             self._legacy_backend_works = False
-            ctx.log.info(
-                "[xbl_bridge] legacy XSts rejected upstream (x-err="
-                f"{x_err!r}, orig_status={resp.status_code}) — forging "
-                "response with bridge's XBL3 JWT; subsequent XBL calls "
-                "will have Authorization swapped XBL2.0→XBL3.0."
+            logger.info(
+                "[xbl_bridge] legacy XSts rejected upstream (x-err=%r, "
+                "orig_status=%d) — forging response with bridge's XBL3 JWT; "
+                "subsequent XBL calls will have Authorization swapped XBL2.0->XBL3.0.",
+                x_err, orig_status,
             )
         else:
-            ctx.log.info(
-                f"[xbl_bridge] forged XSts success (x-err={x_err!r} "
-                f"msg_id={msg_id[:40]})"
+            logger.info(
+                "[xbl_bridge] forged XSts success (x-err=%r msg_id=%s)",
+                x_err, msg_id[:40],
             )
 
     def _translate_profile_settings_response(self, flow: http.HTTPFlow) -> None:
         """Server returns settings keyed by name; legacy Mahjong expects
         them keyed by numeric id. Rewrite in place."""
+        if not flow.response:
+            return
         try:
             payload = json.loads((flow.response.content or b"").decode("utf-8"))
-        except Exception:
+        except (ValueError, UnicodeDecodeError):
             return
         translated = 0
         for pu in payload.get("profileUsers", []):
@@ -2155,9 +2365,10 @@ class XblBridge:
                 pu["hostId"] = int(pu["hostId"])
         new_body = json.dumps(payload).encode("utf-8")
         flow.response.set_content(new_body)
-        ctx.log.info(
-            f"[xbl_bridge] profile-settings response shim: translated "
-            f"{translated} setting keys back to numeric"
+        logger.info(
+            "[xbl_bridge] profile-settings response shim: translated "
+            "%d setting keys back to numeric",
+            translated,
         )
 
 

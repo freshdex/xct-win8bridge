@@ -94,7 +94,7 @@ On startup:
 
 On each game request to `*.xboxlive.com`:
 
-- Legacy mint calls to `auth.xboxlive.com/XSts/xsts.svc/IWSTrust13` pass through untouched (the game needs its 200 OK to keep its sign-in state machine moving).
+- Legacy mint calls to `auth.xboxlive.com/XSts/xsts.svc/IWSTrust13` pass through to upstream, and if the server rejects the deprecated `WLID1.0` token (e.g. `x-err: 0x8015DA87`), the response hook forges a WS-Trust 1.3 `RequestSecurityTokenResponseCollection` carrying the bridge's modern XBL3 JWT so the game's sign-in state machine proceeds.
 - Endpoints that only speak XBL2.0 server-side (`stats.xboxlive.com`, `communications.xboxlive.com`) pass through untouched — our rewrite would actively break them.
 - Everything else with `Authorization: XBL2.0 ...` gets the Authorization header swapped for our XBL3.0 one. **Nothing else is touched.** Not the body, not `x-xbl-contract-version`, not anything. (We tried bumping + translating — legacy games' response parsers quietly reject the modern shape.)
 - Per-user title-group storage (`titlestorage.xboxlive.com/users/xuid(...)/storage/titlestorage/titlegroups/<guid>/...`) returns `403` because our XSTS is not title-scoped — Title-bound tokens require a title's private signing key which only Microsoft has. We shim these with empty-body `200` (GET) / `200` acknowledgements (PUT) so legacy "no saved state yet" behavior kicks in cleanly, rather than the game interpreting 403 as a download failure.
@@ -159,7 +159,7 @@ Double-click **`launch.bat`** at the repo root. Everything runs in a single cons
 
 1. Self-elevate (UAC prompt — needed for cert install, WinHTTP proxy, and loopback exemptions),
 2. Check GitHub for a newer tagged release and auto-update itself in place if one exists (skipped offline or if you have a `.git` checkout),
-3. Install the Python dependencies (`mitmproxy`, `ecdsa`),
+3. Verify (or install) the Python dependencies (`mitmproxy`, `ecdsa`) — skipped immediately on subsequent runs once installed; run `launch.bat --upgrade` to update them,
 4. Use the bundled `bin\ticket_server.exe` (or a locally-built one if you have Rust),
 5. Generate + trust the mitmproxy CA in the Windows Local Machine root store,
 6. Grant loopback exemptions to the supported games,
@@ -167,9 +167,9 @@ Double-click **`launch.bat`** at the repo root. Everything runs in a single cons
 8. Enable the WinINET + WinHTTP system proxies,
 9. Run `mitmdump` in the foreground of the launcher window.
 
-**To stop**: press `Ctrl+C`, then type `N` at the "Terminate batch job (Y/N)?" prompt. `N` lets `stop.bat` run and reverses the proxy changes. `Y` aborts immediately and leaves the proxies pointed at `127.0.0.1:8080` — if that happens, double-click `stop.bat` to recover.
+**To stop**: close the launcher window **or** press `Ctrl+C`. A hidden background watcher detects launcher exit and automatically runs `stop.bat` to disable the system proxies and terminate the helpers. If your PC ever crashes or loses power while the bridge is running, double-click **`stop.bat`** (or simply re-run `launch.bat`, which clears stale proxy state up-front) to recover.
 
-Once it prints `READY`, launch Microsoft Mahjong or Microsoft Minesweeper from Start. The `mitmdump` window scrolls every request the bridge rewrites:
+Once it prints `READY`, launch Microsoft Mahjong, Minesweeper, Solitaire Collection, Adera, Hitman GO, Assassin's Creed Pirates, or Hydro Thunder Hurricane from Start. The `mitmdump` window scrolls every request the bridge rewrites:
 
 ```
 [xbl_bridge] bridged GET profile.xboxlive.com/users/me/id
@@ -177,7 +177,7 @@ Once it prints `READY`, launch Microsoft Mahjong or Microsoft Minesweeper from S
 [xbl_bridge] titlestorage shim: GET 403->200(empty) /users/xuid(...)/.../DailyChallengeSettings,json
 ```
 
-When you're done, press any key in the launcher window (or double-click **`stop.bat`**) to disable the proxies and stop the helpers. The CA and loopback exemptions stay installed so subsequent launches are near-instant.
+The CA and loopback exemptions stay installed after stopping so subsequent launches are near-instant.
 
 ### Manual run
 
@@ -202,6 +202,16 @@ Teardown:
 ```
 reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v ProxyEnable /t REG_DWORD /d 0 /f
 netsh winhttp reset proxy
+```
+
+### Development & Testing
+
+Install the dev tools and run the Python linter and unit test suite:
+
+```
+pip install ecdsa pytest ruff
+ruff check addon tests
+pytest -v
 ```
 
 ### Registering your own app (optional)
